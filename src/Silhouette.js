@@ -4,11 +4,11 @@
  * renders a pixel where it is drawn.
  */
 
-/**
- * <canvas> element used to update Silhouette data from skin bitmap data.
- * @type {CanvasElement}
- */
-let __SilhouetteUpdateCanvas;
+// Keep the original rasterizer for the first two draws and as a fallback.
+let rasterCanvas;
+let firstRead = true;
+/** @type {OffscreenCanvasRenderingContext2D|null|undefined} */
+let readbackContext;
 
 // Optimized Math.min and Math.max for integers;
 // taken from https://web.archive.org/web/20190716181049/http://guihaire.com/code/?p=549
@@ -172,15 +172,7 @@ class Silhouette {
         const width = this._lazyData.width;
         const height = this._lazyData.height;
         if (width && height) {
-            const canvas = Silhouette._updateCanvas();
-            canvas.width = width;
-            canvas.height = height;
-            const ctx = canvas.getContext('2d');
-
-            ctx.clearRect(0, 0, width, height);
-            ctx.drawImage(this._lazyData, 0, 0, width, height);
-            const textureData = ctx.getImageData(0, 0, width, height);
-            this._colorData = textureData.data;
+            this._colorData = Silhouette._readPixels(this._lazyData, width, height);
         }
 
         this._lazyData = null;
@@ -265,15 +257,67 @@ class Silhouette {
     }
 
     /**
-     * Get the canvas element reused by Silhouettes to update their data with.
      * @private
-     * @return {CanvasElement} A canvas to draw bitmap data to.
+     * @returns {OffscreenCanvasRenderingContext2D|null} A verified readback context when supported.
      */
-    static _updateCanvas () {
-        if (typeof __SilhouetteUpdateCanvas === 'undefined') {
-            __SilhouetteUpdateCanvas = document.createElement('canvas');
+    static _readbackContext () {
+        if (typeof readbackContext === 'undefined') {
+            readbackContext = null;
+            if (typeof OffscreenCanvas === 'function') {
+                try {
+                    const ctx = new OffscreenCanvas(1, 1).getContext('2d', {willReadFrequently: true});
+                    if (ctx && ctx.getContextAttributes && ctx.getContextAttributes().willReadFrequently) {
+                        readbackContext = ctx;
+                    }
+                } catch (error) {
+                    // Preserve HTML canvas rasterization when the readback mode cannot be verified.
+                }
+            }
         }
-        return __SilhouetteUpdateCanvas;
+        return readbackContext;
+    }
+
+    /**
+     * @private
+     * @param {CanvasImageSource} source Image to sample.
+     * @param {number} width Width in pixels.
+     * @param {number} height Height in pixels.
+     * @returns {Uint8ClampedArray} The silhouette's RGBA bytes.
+     */
+    static _readPixels (source, width, height) {
+        const ctx = Silhouette._readbackContext();
+        if (!ctx || firstRead || rasterCanvas) {
+            // Chromium can round the first read differently. Its second draw still
+            // rasterizes SVG on the original surface before switching readback mode.
+            if (!rasterCanvas) rasterCanvas = document.createElement('canvas');
+            rasterCanvas.width = width;
+            rasterCanvas.height = height;
+            const original = rasterCanvas.getContext('2d');
+            original.clearRect(0, 0, width, height);
+            original.drawImage(source, 0, 0, width, height);
+            if (!ctx || firstRead) {
+                const pixels = original.getImageData(0, 0, width, height).data;
+                firstRead = false;
+                return pixels;
+            }
+            source = rasterCanvas;
+            rasterCanvas = null;
+        }
+
+        const canvas = ctx.canvas;
+        if (canvas.width !== width) canvas.width = width;
+        if (canvas.height !== height) canvas.height = height;
+        // An image or video without a frame can make drawImage a no-op.
+        if (!(source instanceof HTMLCanvasElement)) ctx.clearRect(0, 0, width, height);
+        ctx.globalCompositeOperation = 'copy';
+        try {
+            ctx.drawImage(source, 0, 0, width, height);
+            return ctx.getImageData(0, 0, width, height).data;
+        } catch (error) {
+            // A failed cross-origin read must not taint subsequent skins.
+            canvas.width = width;
+            throw error;
+        }
     }
 }
 
